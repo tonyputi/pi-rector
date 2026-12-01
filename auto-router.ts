@@ -1,7 +1,9 @@
 /** Rector: configurable virtual model groups, selected manually or by a classifier. */
-import { readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
+import { closeSync, openSync, readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isContextOverflow, type Api, type AssistantMessage, type Message, type Model, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ModelRoute, type ModelRouteRequest } from "@earendil-works/pi-coding-agent";
@@ -40,6 +42,10 @@ export interface Usage {
 	counts: Record<string, number>;
 	blocked: Record<string, number>;
 }
+type UsageChange = { provider: string } & (
+	| { type: "dispatch" }
+	| { type: "block" | "clear"; deadline: number }
+);
 type Registry = Pick<ExtensionContext["modelRegistry"], "find" | "findOfType" | "classify" | "hasConfiguredAuth">;
 
 const DEFAULTS: RectorConfig = {
@@ -181,9 +187,25 @@ export function readUsage(path = USAGE_FILE): Usage {
 		throw new Error(`Cannot read Rector usage from ${path}; restore or back up the file before resetting it`, { cause: error });
 	}
 }
-export function writeUsage(usage: Usage, path = USAGE_FILE): void {
-	const temporary = `${path}.${randomUUID()}.tmp`;
+function applyUsageChange(usage: Usage, { provider, ...change }: UsageChange): boolean {
+	if (change.type === "dispatch") {
+		usage.counts[provider] = (usage.counts[provider] ?? 0) + 1;
+		return true;
+	}
+	const deadline = Object.hasOwn(usage.blocked, provider) ? usage.blocked[provider] : undefined;
+	if (change.type === "clear") {
+		return deadline === change.deadline && delete usage.blocked[provider];
+	}
+	if (deadline !== undefined && deadline >= change.deadline) return false;
+	usage.blocked = { ...usage.blocked, [provider]: change.deadline };
+	return true;
+}
+
+function replaceUsage(usage: Usage, path: string): void {
+	const temporary = `${path}.write.tmp`;
 	try {
+		// Only the lock holder can remove a previous writer's interrupted replacement.
+		rmSync(temporary, { force: true });
 		writeFileSync(temporary, JSON.stringify(usage), { mode: 0o600, flag: "wx" });
 		renameSync(temporary, path);
 	} catch {
@@ -191,6 +213,29 @@ export function writeUsage(usage: Usage, path = USAGE_FILE): void {
 	} finally {
 		try { rmSync(temporary, { force: true }); } catch { /* Best-effort temporary-file cleanup. */ }
 	}
+}
+
+export async function updateUsage(changes: UsageChange[], path: string): Promise<void> {
+	if (!changes.length) return;
+	let fd: number;
+	try {
+		// Keep the lock inode stable across replacements; the OS releases the lock on close or exit.
+		fd = openSync(`${path}.lock`, "a+", 0o600);
+	} catch { return; }
+	try {
+		try {
+			const { tryLock } = createRequire(import.meta.url)("fs-native-extensions") as typeof import("fs-native-extensions");
+			const deadline = performance.now() + 1000;
+			while (!tryLock(fd)) {
+				await delay(25);
+				if (performance.now() >= deadline) return;
+			}
+		} catch { return; }
+		const latest = readUsage(path);
+		let changed = false;
+		for (const change of changes) if (applyUsageChange(latest, change)) changed = true;
+		if (changed) replaceUsage(latest, path);
+	} finally { closeSync(fd); }
 }
 
 const DAY_INDEX: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
@@ -266,13 +311,18 @@ export function parseReset(message: string | undefined, now = Date.now()): numbe
 	}
 	return delay > 0 ? now + Math.min(delay, 5 * 3_600_000) : null;
 }
-function block(usage: Usage, provider: string, message: string | undefined, now: number): void {
-	usage.blocked[provider] = Math.max(usage.blocked[provider] ?? 0, parseReset(message, now) ?? now + RETRY_AFTER_UNKNOWN);
-}
-export function recordResponse(usage: Usage, message: AssistantMessage, now = Date.now()): void {
-	if (message.stopReason === "error") {
-		if (!isContextOverflow(message)) block(usage, message.provider, message.errorMessage, now);
-	} else if (message.stopReason !== "aborted") delete usage.blocked[message.provider];
+export function recordResponse(usage: Usage, message: AssistantMessage, now = Date.now()): UsageChange | undefined {
+	const { provider, stopReason } = message;
+	let change: UsageChange;
+	if (stopReason === "error") {
+		if (isContextOverflow(message)) return;
+		change = { type: "block", provider, deadline: parseReset(message.errorMessage, now) ?? now + RETRY_AFTER_UNKNOWN };
+	} else {
+		if (stopReason === "aborted" || !Object.hasOwn(usage.blocked, provider)) return;
+		change = { type: "clear", provider, deadline: usage.blocked[provider] };
+	}
+	applyUsageChange(usage, change);
+	return change;
 }
 function lastUserText(messages: readonly Message[]): string {
 	const content = messages.filter((message) => message.role === "user").at(-1)?.content ?? "";
@@ -334,9 +384,12 @@ function criteriaEvaluator(config: RectorConfig, request: ModelRouteRequest<Rout
 }
 
 /** Resolve two levels only: ordered groups, then physical candidates. */
-export async function routeRequest(config: RectorConfig, groupId: string | undefined, request: ModelRouteRequest<RouterState>, registry: Registry, usage: Usage, now = new Date()): Promise<ModelRoute<RouterState>> {
+export async function routeRequest(config: RectorConfig, groupId: string | undefined, request: ModelRouteRequest<RouterState>, registry: Registry, usage: Usage, now = new Date(), changes?: UsageChange[]): Promise<ModelRoute<RouterState>> {
 	request.signal?.throwIfAborted();
-	if (request.reason === "retry" && request.failed) recordResponse(usage, request.failed.message, now.getTime());
+	if (request.reason === "retry" && request.failed) {
+		const change = recordResponse(usage, request.failed.message, now.getTime());
+		if (change) changes?.push(change);
+	}
 	const locked = groupId ?? (request.reason !== "user" && request.reason !== "direct" ? request.state?.group : undefined);
 	const groups = locked === undefined ? Object.keys(config.models) : [locked];
 	const needed = new Set<string>();
@@ -380,11 +433,16 @@ export async function routeRequest(config: RectorConfig, groupId: string | undef
 			return undefined;
 		};
 		const dispatch = (index: number, model: Model<Api>, sticky = false): ModelRoute<RouterState> => {
+			request.signal?.throwIfAborted();
 			const entry = candidates[index];
 			const state: RouterState = { group, openaiProvider: request.state?.openaiProvider, matches: evaluator.results(), criteriaVersion: evaluator.version };
 			if ((OPENAI as readonly string[]).includes(model.provider)) {
 				state.openaiProvider = model.provider;
-				if (!sticky) usage.counts[model.provider] = (usage.counts[model.provider] ?? 0) + 1;
+				if (!sticky) {
+					const change = { type: "dispatch", provider: model.provider } as const;
+					applyUsageChange(usage, change);
+					changes?.push(change);
+				}
 			}
 			return {
 				model,
@@ -419,7 +477,7 @@ export async function routeRequest(config: RectorConfig, groupId: string | undef
 	throw new Error(`${label} (${skipped.join("; ")})`);
 }
 
-export default function (pi: ExtensionAPI) {
+export default function (pi: ExtensionAPI, usagePath = USAGE_FILE) {
 	const user = readSettings(join(getAgentDir(), "settings.json"));
 	const project = readSettings(join(process.cwd(), ".pi", "settings.json"));
 	const config = resolveConfig(user, project);
@@ -429,17 +487,16 @@ export default function (pi: ExtensionAPI) {
 			provider: "rector", id, name, thinkingLevels: LEVELS,
 			async route(request, ctx) {
 				if (usesProject && !ctx.isProjectTrusted()) throw new Error("Rector project configuration requires project trust. Trust the project and reload Pi, or remove its Rector settings.");
-				const usage = readUsage();
-				try { return await routeRequest(config, id === "auto" ? undefined : id, request, ctx.modelRegistry, usage); }
-				finally { writeUsage(usage); }
+				const usage = readUsage(usagePath), changes: UsageChange[] = [];
+				try { return await routeRequest(config, id === "auto" ? undefined : id, request, ctx.modelRegistry, usage, new Date(), changes); }
+				finally { await updateUsage(changes, usagePath); }
 			},
 		});
 	}
-	pi.on("message_end", (event, ctx) => {
+	pi.on("message_end", async (event, ctx) => {
 		const message = event.message;
 		if (ctx.model?.provider !== "rector" || message.role !== "assistant" || message.provider === "rector") return;
-		const usage = readUsage();
-		recordResponse(usage, message);
-		writeUsage(usage);
+		const change = recordResponse(readUsage(usagePath), message);
+		if (change) await updateUsage([change], usagePath);
 	});
 }

@@ -1,3 +1,4 @@
 node_modules/
 router-usage.json
+router-usage.json.lock
 router-usage.json.*.tmp
