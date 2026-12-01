@@ -28,6 +28,8 @@ This is a configurable routing policy, not a subscription-metering service. Rect
 
 ### 1. Install
 
+Pi 1.4.0 is the minimum supported version. Rector uses Node built-ins and Pi's virtual-model and classifier APIs. Both Pi peer packages (`@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent`) are supplied by the host and are not bundled with Rector.
+
 From Git:
 
 ```bash
@@ -45,8 +47,6 @@ Or install the published package from npm:
 ```bash
 pi install npm:pi-rector
 ```
-
-No additional runtime dependencies: Rector uses Node built-ins and Pi's APIs. Development checks target Pi 1.4.0, including its virtual-model and classifier APIs.
 
 ### 2. Connect your providers
 
@@ -293,6 +293,8 @@ npm ci
 npx tsc --noEmit
 npm test
 ```
+
+`npm ci` uses the Pi versions pinned in `package-lock.json`; those versions can be newer than the supported minimum.
 
 The extension ships as `auto-router.ts`, without a build step. Tests use Node's built-in runner, mocked classifiers/catalogs, temporary settings, and an offline Pi runtime. CI runs on Node 22 and 24. No real provider calls or credentials are needed.
 
