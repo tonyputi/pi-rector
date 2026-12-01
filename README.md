@@ -28,13 +28,7 @@ This is a configurable routing policy, not a subscription-metering service. Rect
 
 ### 1. Install
 
-Install the published package from npm:
-
-```bash
-pi install npm:pi-rector
-```
-
-Or install from Git:
+From Git:
 
 ```bash
 pi install git:github.com/tonyputi/pi-rector
@@ -44,6 +38,12 @@ Or a local checkout:
 
 ```bash
 pi install /absolute/path/to/pi-rector
+```
+
+Or install the published package from npm:
+
+```bash
+pi install npm:pi-rector
 ```
 
 No additional runtime dependencies: Rector uses Node built-ins and Pi's APIs. Development checks target Pi 1.4.0, including its virtual-model and classifier APIs.
