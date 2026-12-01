@@ -54,9 +54,16 @@ check("fractional compact reset", parseReset("Please try again in 1.253s", NOW),
 check("fractional word reset", parseReset("Retry after 0.5 seconds", NOW), NOW + 500);
 check("compound fractional reset", parseReset("retry in 1.5 minutes and 0.25 seconds", NOW), NOW + 90_250);
 check("compound reset duration", parseReset("resets in 2 hours and 30 minutes", NOW), NOW + 2.5 * 3_600_000);
+check("retry delay after quota window", parseReset("Rate limit: 100 requests per 1 minute. Retry in 2 seconds.", 0), 2000);
+check("retry delay before quota window", parseReset("Retry in 2 seconds. Limit: 100 requests per 1 minute.", 0), 2000);
+check("fractional retry delay before quota window", parseReset("Please try again in 1.253s. Limit: 100 requests per 1 minute.", 0), 1253);
+check("compound reset before quota window", parseReset("Resets in 2 hours and 30 minutes; limit: 100 requests per 1 minute.", 0), 2.5 * 3_600_000);
+check("retry delay overrides unrelated timestamp", parseReset("Request received at 2026-10-20T10:00:00Z. Retry after 2 seconds.", NOW), NOW + 2000);
+check("reset timestamp overrides unrelated timestamp", parseReset("Request received at 2026-10-20T10:00:00Z. Resets at 2026-10-20 11:00:00.500Z.", NOW), NOW + 3_600_500);
 check("duration capped", parseReset("retry in 10 days", NOW), NOW + 5 * 3_600_000);
 check("timestamp capped", parseReset("reset 2030-01-01T00:00:00Z", NOW), NOW + 7 * 86_400_000);
 check("hyphenated limit ignored", parseReset("You have hit your 5-hour usage limit", NOW), null);
+check("bare clock time ignored", parseReset("Resets at 15:30", NOW), null);
 check("no reset message", parseReset(undefined, NOW), null);
 check("empty reset message", parseReset("", NOW), null);
 
@@ -427,8 +434,9 @@ test("automatic retry stays in its selected group even if another group is usabl
 });
 test("retry follows candidate order even across providers", async () => {
 	const f = fixture(); const first = await f.route("standard");
-	const next = await f.route("standard", { reason: "retry", state: first.state, failed: failed(first.model) });
+	const next = await f.route("standard", { reason: "retry", state: first.state, failed: failed(first.model, "Retry in 2 seconds. Limit: 100 requests per 1 minute.") });
 	assert.equal(first.model.provider, "zai"); assert.equal(next.model.id, "gpt-6.1-terra");
+	assert.equal(f.usage.blocked.zai, NOW + 2000);
 });
 test("unknown reset uses 30 minutes; existing longer blocks are preserved", async () => {
 	const f = fixture(); const model = f.catalog.get("zai/glm-5.3")!;
@@ -504,7 +512,7 @@ test("context overflow retry can reuse the provider after Pi compacts", async ()
 });
 test("rate limits still block even when their text mentions tokens", () => {
 	const f = fixture();
-	recordResponse(f.usage, response({ provider: "zai", stopReason: "error", errorMessage: "rate limit: too many tokens; retry in 2 seconds" }), NOW);
+	recordResponse(f.usage, response({ provider: "zai", stopReason: "error", errorMessage: "rate limit: 100 tokens per 1 minute; retry in 2 seconds" }), NOW);
 	assert.equal(f.usage.blocked.zai, NOW + 2000);
 });
 test("an observed error blocks the next turn even without a Pi retry", async () => {
