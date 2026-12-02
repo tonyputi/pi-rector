@@ -7,8 +7,7 @@ body:
       value: |
         Thanks for taking the time to report a problem.
 
-        **Never paste secrets**: no PEM private keys, no tokens, no credential-file contents.
-        ``/model` and the `autoRouter` settings section` is designed to be safe to share — its output contains no secrets.
+        This form is public. Do not include credentials, full settings, private prompts, or session histories.
         For security-sensitive reports, use [private vulnerability reporting](https://github.com/tonyputi/pi-rector/security/advisories/new) instead of this form.
   - type: textarea
     id: what-happened
@@ -36,7 +35,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Pi version, extension version, OS, and the config source — all shown by ``/model` and the `autoRouter` settings section` inside Pi.
+      description: Include the Pi and Rector versions, your OS, and whether you use user or project settings.
       render: shell
     validations:
       required: true
@@ -44,7 +43,7 @@ body:
     id: output
     attributes:
       label: Relevant output
-      description: Output of ``/model` and the `autoRouter` settings section`, failing git/gh commands, terminal errors — no secrets.
+      description: Share only the relevant error or output. If configuration is needed to reproduce the bug, include a minimal, sanitized `rector` example. Replace private instructions and model names with placeholders.
       render: shell
     validations:
       required: false
