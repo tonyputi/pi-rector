@@ -324,14 +324,20 @@ export function recordResponse(usage: Usage, message: AssistantMessage, now = Da
 	applyUsageChange(usage, change);
 	return change;
 }
-function lastUserText(messages: readonly Message[]): string {
-	const content = messages.filter((message) => message.role === "user").at(-1)?.content ?? "";
-	return typeof content === "string" ? content : content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+type UserContent = Extract<Message, { role: "user" }>["content"];
+
+function currentUserContent(ctx: ExtensionContext): UserContent | undefined {
+	// Use the session roles before Pi converts summaries and other context into model messages.
+	const { messages } = ctx.sessionManager.buildSessionProjection();
+	const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
+	const user = messages.slice(lastAssistant + 1).findLast((message) => message.role === "user");
+	return user?.content;
 }
 /** Evaluate each referenced classifier once per prompt; group and candidate gates share answers. */
-function criteriaEvaluator(config: RectorConfig, request: ModelRouteRequest<RouterState>, registry: Registry, now: Date, needed: Set<string>) {
+function criteriaEvaluator(config: RectorConfig, request: ModelRouteRequest<RouterState>, registry: Registry, now: Date, needed: Set<string>, userContent?: UserContent) {
 	const version = createHash("sha256").update(JSON.stringify(config.criteria)).digest("hex");
-	const reuse = request.reason !== "user" && request.state?.criteriaVersion === version;
+	const reuse = (request.reason === "continuation" || request.reason === "retry") && request.state?.criteriaVersion === version;
+	const prompt = request.reason === "user" && (typeof userContent === "string" ? userContent : userContent?.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"));
 	const answers = new Map<string, boolean>(reuse ? Object.entries(request.state?.matches ?? {}).filter(([name, value]) => needed.has(name) && typeof value === "boolean") : []);
 	let changed = !reuse;
 	const evaluate = async (name: string): Promise<boolean> => {
@@ -345,12 +351,13 @@ function criteriaEvaluator(config: RectorConfig, request: ModelRouteRequest<Rout
 		// Default every answer to false; a missing model, refusal, or error must not open a gate.
 		for (const key of batch) answers.set(key, false);
 		changed = true;
+		if (!prompt) return false;
 		try {
 			const [provider, id] = modelParts(def.model, "classifier criterion");
 			const model = registry.findOfType("classifier", provider, id);
 			if (!model) return false;
 			const result = await registry.classify(model, {
-				state: { prompt: lastUserText(request.messages).slice(0, 16_000) },
+				state: { prompt: prompt.slice(0, 16_000) },
 				questions: Object.fromEntries(batch.map((key, index) => {
 					const criterion = config.criteria[key] as Extract<Criterion, { type: "classifier" }>;
 					return [`q${index}`, { type: "bool" as const, instructions: criterion.instructions, criteria: { true: "The condition is satisfied.", false: "The condition is not satisfied." } }];
@@ -384,7 +391,7 @@ function criteriaEvaluator(config: RectorConfig, request: ModelRouteRequest<Rout
 }
 
 /** Resolve two levels only: ordered groups, then physical candidates. */
-export async function routeRequest(config: RectorConfig, groupId: string | undefined, request: ModelRouteRequest<RouterState>, registry: Registry, usage: Usage, now = new Date(), changes?: UsageChange[]): Promise<ModelRoute<RouterState>> {
+export async function routeRequest(config: RectorConfig, groupId: string | undefined, request: ModelRouteRequest<RouterState>, registry: Registry, usage: Usage, now = new Date(), changes?: UsageChange[], userContent?: UserContent): Promise<ModelRoute<RouterState>> {
 	request.signal?.throwIfAborted();
 	if (request.reason === "retry" && request.failed) {
 		const change = recordResponse(usage, request.failed.message, now.getTime());
@@ -399,7 +406,7 @@ export async function routeRequest(config: RectorConfig, groupId: string | undef
 		for (const name of spec.criteria ?? []) if (groupId === undefined || config.criteria[name].type !== "classifier") needed.add(name);
 		for (const entry of spec.candidates) if (typeof entry !== "string") for (const name of entry.criteria ?? []) needed.add(name);
 	}
-	const evaluator = criteriaEvaluator(config, request, registry, now, needed);
+	const evaluator = criteriaEvaluator(config, request, registry, now, needed, userContent);
 	const skipped: string[] = [];
 	for (const group of groups) {
 		const spec = config.models[group];
@@ -488,7 +495,8 @@ export default function (pi: ExtensionAPI, usagePath = USAGE_FILE) {
 			async route(request, ctx) {
 				if (usesProject && !ctx.isProjectTrusted()) throw new Error("Rector project configuration requires project trust. Trust the project and reload Pi, or remove its Rector settings.");
 				const usage = readUsage(usagePath), changes: UsageChange[] = [];
-				try { return await routeRequest(config, id === "auto" ? undefined : id, request, ctx.modelRegistry, usage, new Date(), changes); }
+				const userContent = request.reason === "user" ? currentUserContent(ctx) : undefined;
+				try { return await routeRequest(config, id === "auto" ? undefined : id, request, ctx.modelRegistry, usage, new Date(), changes, userContent); }
 				finally { await updateUsage(changes, usagePath); }
 			},
 		});

@@ -151,7 +151,7 @@ A classifier criterion names a compatible `provider/model` and an `instructions`
 
 Multiple questions may all be true. **Configuration order breaks ties**, not classifier confidence or a hidden ranking algorithm. Descriptions are semantic rules, not deterministic guarantees.
 
-Rector sends up to 16,000 characters of text from the last user message to the configured classifier provider. It does not send conversation history or images. Questions using the same classifier model are batched when needed; unused criterion definitions are not sent. Different classifier models can require separate calls, adding latency and usage charges.
+At the start of a user turn, Rector sends up to 16,000 characters of the latest user text recorded in the Pi session to the configured classifier provider. It does not send summaries, other conversation history, or images. Direct requests and requests without current user text do not call a classifier. Continuations and retries can reuse cached answers. Questions using the same classifier model are batched when needed; unused criterion definitions are not sent. Different classifier models can require separate calls, adding latency and usage charges.
 
 Answers are reused within the user turn, including continuations and retries. A new user turn or changed criterion definitions invalidates them. Branch-local routing state stores boolean results and a configuration hash, not the prompt. Define a final unconditioned group if classifier failure should have a fallback; there is no separate global classifier or hidden fallback setting.
 
