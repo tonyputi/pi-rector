@@ -249,15 +249,21 @@ const UNITS: Record<string, number> = {
 };
 export function parseReset(message: string | undefined, now = Date.now()): number | null {
 	if (!message) return null;
-	const stamp = message.match(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/);
-	if (stamp) {
+	const marker = /\b(?:retry\s+(?:after|in)|try\s+again\s+in|resets?(?:\s+(?:in|at)|(?=\s*:?\s*\d)))\b\s*:?\s*/i.exec(message);
+	const value = marker ? message.slice(marker.index + marker[0].length) : message;
+	const stamp = /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/.exec(value);
+	if (stamp && (!marker || stamp.index === 0)) {
 		let iso = stamp[0].replace(" ", "T");
 		if (!/(?:Z|[+-]\d{2}:?\d{2})$/.test(iso)) iso += "Z";
 		const t = Date.parse(iso);
 		if (!Number.isNaN(t)) return Math.min(Math.max(t, now + 60_000), now + 7 * 86_400_000);
 	}
-	let delay = 0;
-	for (const match of message.matchAll(/(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|s|m|h|d)\b/g)) delay += Number(match[1]) * (UNITS[match[2]] ?? 0);
+	let delay = 0, end = 0;
+	for (const match of value.matchAll(/(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|s|m|h|d)\b/g)) {
+		if (marker && (end === 0 ? match.index !== 0 : !/^\s*,?\s*(?:and\s+)?$/i.test(value.slice(end, match.index)))) break;
+		delay += Number(match[1]) * (UNITS[match[2]] ?? 0);
+		end = match.index + match[0].length;
+	}
 	return delay > 0 ? now + Math.min(delay, 5 * 3_600_000) : null;
 }
 function block(usage: Usage, provider: string, message: string | undefined, now: number): void {

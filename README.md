@@ -237,7 +237,7 @@ Automatic requests without turn state, including direct requests such as compact
 
 ### Blocks and local state
 
-Physical assistant errors observed while using Rector create provider-wide blocks, except context-overflow errors recognized by Pi: those remain eligible for Pi's compact-and-retry recovery. Reset parsing recognizes date-time stamps and durations such as `2 hours and 30 minutes` or `1.253s`. Date-time stamps are clamped to one minute–seven days ahead; durations are capped at five hours. Unrecognized reset information uses 30 minutes. A bare clock time such as `15:30` is not a recognized timestamp.
+Physical assistant errors observed while using Rector create provider-wide blocks, except context-overflow errors recognized by Pi: those remain eligible for Pi's compact-and-retry recovery. Reset parsing uses the value marked as a retry or reset when present. For example, `Rate limit: 100 requests per 1 minute. Retry in 2 seconds.` blocks for two seconds, not 62. Supported values include date-time stamps and durations such as `2 hours and 30 minutes` or `1.253s`. Date-time stamps are clamped to one minute–seven days ahead; durations are capped at five hours. Unrecognized reset information uses 30 minutes. A bare clock time such as `15:30` is not a recognized timestamp.
 
 Only newly observed successful responses clear blocks; historical successful responses do not. Selecting a normal physical model does not update Rector state.
 
