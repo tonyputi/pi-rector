@@ -40,7 +40,7 @@ Or a local checkout:
 pi install /absolute/path/to/pi-rector
 ```
 
-The npm package is not yet published. Once available, installation will also be:
+Or install the published package from npm:
 
 ```bash
 pi install npm:pi-rector
