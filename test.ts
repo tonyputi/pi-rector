@@ -288,7 +288,10 @@ function fixture() {
 		},
 	};
 	const request = (overrides: Partial<ModelRouteRequest<RouterState>> = {}): ModelRouteRequest<RouterState> => ({ reason: "user", thinkingLevel: "medium", messages: [{ role: "user", content: "Fix this bug", timestamp: NOW }], ...overrides }) as ModelRouteRequest<RouterState>;
-	const route = (group: string | undefined = undefined, overrides: Partial<ModelRouteRequest<RouterState>> = {}) => routeRequest(c, group, request(overrides), registry, usage, new Date(NOW));
+	const route = (group: string | undefined = undefined, overrides: Partial<ModelRouteRequest<RouterState>> = {}) => {
+		const req = request(overrides);
+		return routeRequest(c, group, req, registry, usage, new Date(NOW), undefined, req.messages.findLast((message) => message.role === "user")?.content);
+	};
 	return {
 		c, usage, catalog, noAuth, registry, request, route,
 		setAnswer: (value: string) => { answer = value; },
@@ -325,9 +328,10 @@ function usageWriters(path: string, c: RectorConfig) {
 		process.chdir(cwd); if (agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = agentDir;
 		rmSync(dir, { recursive: true, force: true });
 	}
-	const context = (modelRegistry: ReturnType<typeof fixture>["registry"]) => ({ modelRegistry, model: { provider: "rector" } }) as ExtensionContext;
 	return {
-		route: (f: ReturnType<typeof fixture>, id: string, overrides?: Partial<ModelRouteRequest<RouterState>>) => routes.get(id)!(f.request(overrides), context(f.registry)),
+		route: (f: ReturnType<typeof fixture>, id: string, overrides?: Partial<ModelRouteRequest<RouterState>>, sessionMessages = f.request().messages) => routes.get(id)!(f.request(overrides), {
+			modelRegistry: f.registry, model: { provider: "rector" }, sessionManager: { buildSessionProjection: () => ({ messages: sessionMessages }) },
+		} as ExtensionContext),
 		end: (message: AssistantMessage) => messageEnd({ message }, { model: { provider: "rector" } } as ExtensionContext),
 	};
 }
@@ -511,7 +515,7 @@ test("criteria edits invalidate persisted classifier answers", async () => {
 	f.c.criteria.complexTask = { type: "classifier", model: "opencode/jev-1.13-free", instructions: "New rule" };
 	f.setAnswer("standard");
 	await assert.rejects(f.route(undefined, { reason: "continuation", state: first.state, previous: { model: first.model, thinkingLevel: first.thinkingLevel } }), /group criteria/);
-	assert.equal(f.calls, 2);
+	assert.equal(f.calls, 1);
 });
 
 test("peak window skips GLM; Terra does not downgrade to Luna", async () => {
@@ -615,9 +619,21 @@ test("historical successful response cannot clear a current provider block", asy
 	const result = await f.route("complex", { previous: { model: f.catalog.get("openai/gpt-6.1-sol")!, thinkingLevel: "medium" } });
 	assert.equal(result.model.provider, "openai-codex"); assert.equal(f.usage.blocked.openai, NOW + 60_000);
 });
-test("direct automatic requests follow the same ordered criteria", async () => {
+test("direct requests skip classifiers and use the fallback", async () => {
 	const f = fixture(); f.setAnswer("simple");
-	assert.equal((await f.route(undefined, { reason: "direct" })).state?.group, "simple"); assert.equal(f.calls, 1);
+	assert.equal((await f.route(undefined, { reason: "direct" })).state?.group, "standard"); assert.equal(f.calls, 0);
+});
+test("the extension classifies session user text, not model context", async (t) => {
+	const f = fixture(); f.setAnswer("simple");
+	const runner = usageWriters(usagePath(t), f.c);
+	await runner.route(f, "auto", { messages: [{ role: "user", content: "synthetic context", timestamp: NOW }] });
+	assert.deepEqual(f.context?.state, { prompt: "Fix this bug" });
+});
+test("without a current session user message, the extension does not classify", async (t) => {
+	const f = fixture(); f.setAnswer("simple");
+	const runner = usageWriters(usagePath(t), f.c);
+	await runner.route(f, "auto", undefined, [...f.request().messages, response({ provider: "zai", stopReason: "stop" })]);
+	assert.equal(f.calls, 0);
 });
 test("aborted requests do not dispatch or fallback", async () => {
 	const f = fixture(); const controller = new AbortController(); controller.abort();
