@@ -50,5 +50,8 @@
 			"@semantic-release/npm",
 			"@semantic-release/github"
 		]
+	},
+	"dependencies": {
+		"fs-native-extensions": "1.6.0"
 	}
 }

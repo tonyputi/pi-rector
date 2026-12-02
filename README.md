@@ -241,7 +241,7 @@ Physical assistant errors observed while using Rector create provider-wide block
 
 Only newly observed successful responses clear blocks; historical successful responses do not. Selecting a normal physical model does not update Rector state.
 
-`router-usage.json`, beside the extension, persists dispatch counts and block deadlines. It contains routing metadata rather than prompts or credentials. Counts are not token usage or remaining quota. Writes replace the file atomically; invalid files stop routing rather than silently erasing history. Keep the installation writable for persistence; separate installations have separate state, and concurrent processes can overwrite one another's updates. Atomic replacement does not coordinate concurrent writers.
+`router-usage.json`, beside the extension, persists dispatch counts and block deadlines. It contains routing metadata rather than prompts or credentials. Counts are not token usage or remaining quota. Writes replace the file atomically; invalid files stop routing rather than silently erasing history. Concurrent Rector processes in the same installation merge dispatch counts and provider block changes under a shared lock. Route selection still uses a snapshot; it does not reserve quota or guarantee that concurrent requests select different accounts. Separate installations have separate state.
 
 ## Current limitations
 
@@ -249,7 +249,7 @@ Only newly observed successful responses clear blocks; historical successful res
 - Failure blocks are provider-wide, not model-specific. They do not distinguish quota exhaustion from transient network errors.
 - A boolean classifier can satisfy multiple group conditions; order is part of the policy and must be reviewed.
 - Initial automatic selection may use a later, less capable group if an earlier group cannot serve the request. Continuations and retries do not switch groups.
-- Persistence is best-effort and not safe for concurrent writers.
+- Persistence is best-effort. If the installation is read-only, file locking is unavailable, or the lock stays busy for one second, Rector skips the update and keeps existing usage data.
 
 ## Migration
 
