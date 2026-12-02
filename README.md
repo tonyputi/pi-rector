@@ -28,6 +28,8 @@ This is a configurable routing policy, not a subscription-metering service. Rect
 
 ### 1. Install
 
+Pi 1.4.0 is the minimum supported version. Rector uses Node built-ins and Pi's virtual-model and classifier APIs. Both Pi peer packages (`@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent`) are supplied by the host and are not bundled with Rector.
+
 From Git:
 
 ```bash
@@ -40,13 +42,11 @@ Or a local checkout:
 pi install /absolute/path/to/pi-rector
 ```
 
-The npm package is not yet published. Once available, installation will also be:
+Or install the published package from npm:
 
 ```bash
 pi install npm:pi-rector
 ```
-
-No additional runtime dependencies: Rector uses Node built-ins and Pi's APIs. Development checks target Pi 1.4.0, including its virtual-model and classifier APIs.
 
 ### 2. Connect your providers
 
@@ -237,11 +237,11 @@ Automatic requests without turn state, including direct requests such as compact
 
 ### Blocks and local state
 
-Physical assistant errors observed while using Rector create provider-wide blocks, except context-overflow errors recognized by Pi: those remain eligible for Pi's compact-and-retry recovery. Reset parsing recognizes date-time stamps and durations such as `2 hours and 30 minutes` or `1.253s`. Date-time stamps are clamped to one minute–seven days ahead; durations are capped at five hours. Unrecognized reset information uses 30 minutes. A bare clock time such as `15:30` is not a recognized timestamp.
+Physical assistant errors observed while using Rector create provider-wide blocks, except context-overflow errors recognized by Pi: those remain eligible for Pi's compact-and-retry recovery. Reset parsing uses the value marked as a retry or reset when present. For example, `Rate limit: 100 requests per 1 minute. Retry in 2 seconds.` blocks for two seconds, not 62. Supported values include date-time stamps and durations such as `2 hours and 30 minutes` or `1.253s`. Date-time stamps are clamped to one minute–seven days ahead; durations are capped at five hours. Unrecognized reset information uses 30 minutes. A bare clock time such as `15:30` is not a recognized timestamp.
 
 Only newly observed successful responses clear blocks; historical successful responses do not. Selecting a normal physical model does not update Rector state.
 
-`router-usage.json`, beside the extension, persists dispatch counts and block deadlines. It contains routing metadata rather than prompts or credentials. Counts are not token usage or remaining quota. Writes replace the file atomically; invalid files stop routing rather than silently erasing history. Keep the installation writable for persistence; separate installations have separate state, and concurrent processes can overwrite one another's updates. Atomic replacement does not coordinate concurrent writers.
+`router-usage.json`, beside the extension, persists dispatch counts and block deadlines. It contains routing metadata rather than prompts or credentials. Counts are not token usage or remaining quota. Writes replace the file atomically; invalid files stop routing rather than silently erasing history. Concurrent Rector processes in the same installation merge dispatch counts and provider block changes under a shared lock. Route selection still uses a snapshot; it does not reserve quota or guarantee that concurrent requests select different accounts. Separate installations have separate state.
 
 ## Current limitations
 
@@ -249,7 +249,7 @@ Only newly observed successful responses clear blocks; historical successful res
 - Failure blocks are provider-wide, not model-specific. They do not distinguish quota exhaustion from transient network errors.
 - A boolean classifier can satisfy multiple group conditions; order is part of the policy and must be reviewed.
 - Initial automatic selection may use a later, less capable group if an earlier group cannot serve the request. Continuations and retries do not switch groups.
-- Persistence is best-effort and not safe for concurrent writers.
+- Persistence is best-effort. If the installation is read-only, file locking is unavailable, or the lock stays busy for one second, Rector skips the update and keeps existing usage data.
 
 ## Migration
 
@@ -293,6 +293,8 @@ npm ci
 npx tsc --noEmit
 npm test
 ```
+
+`npm ci` uses the Pi versions pinned in `package-lock.json`; those versions can be newer than the supported minimum.
 
 The extension ships as `auto-router.ts`, without a build step. Tests use Node's built-in runner, mocked classifiers/catalogs, temporary settings, and an offline Pi runtime. CI runs on Node 22 and 24. No real provider calls or credentials are needed.
 

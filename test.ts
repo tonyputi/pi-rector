@@ -1,13 +1,16 @@
 /** Network-free checks: config validation, routing, retry behavior, and Pi registration. */
 import assert from "node:assert/strict";
-import fs, { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import fs, { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import test from "node:test";
+import { dirname, join } from "node:path";
+import type { Writable } from "node:stream";
+import test, { type TestContext } from "node:test";
 import type { Api, AssistantMessage, ClassifierApi, ClassifierContext, ClassifierModel, ClassifierResult, Model } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime, type ExtensionAPI, type ExtensionContext, type ModelRouteRequest } from "@earendil-works/pi-coding-agent";
-import extension, { type Criterion, type RectorConfig, type RouterState, type TimeSpec, type Usage, localParts, parseDays, parseReset, readUsage, writeUsage, recordResponse, resolveConfig, routeRequest, timeMatches, validateConfig } from "./auto-router.ts";
+import extension, { type Criterion, type RectorConfig, type RouterState, type TimeSpec, type Usage, localParts, parseDays, parseReset, readUsage, updateUsage, recordResponse, resolveConfig, routeRequest, timeMatches, validateConfig } from "./auto-router.ts";
 
 test("release publishes npm and GitHub assets without protected-branch write-back", () => {
 	const { release } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
@@ -54,9 +57,16 @@ check("fractional compact reset", parseReset("Please try again in 1.253s", NOW),
 check("fractional word reset", parseReset("Retry after 0.5 seconds", NOW), NOW + 500);
 check("compound fractional reset", parseReset("retry in 1.5 minutes and 0.25 seconds", NOW), NOW + 90_250);
 check("compound reset duration", parseReset("resets in 2 hours and 30 minutes", NOW), NOW + 2.5 * 3_600_000);
+check("retry delay after quota window", parseReset("Rate limit: 100 requests per 1 minute. Retry in 2 seconds.", 0), 2000);
+check("retry delay before quota window", parseReset("Retry in 2 seconds. Limit: 100 requests per 1 minute.", 0), 2000);
+check("fractional retry delay before quota window", parseReset("Please try again in 1.253s. Limit: 100 requests per 1 minute.", 0), 1253);
+check("compound reset before quota window", parseReset("Resets in 2 hours and 30 minutes; limit: 100 requests per 1 minute.", 0), 2.5 * 3_600_000);
+check("retry delay overrides unrelated timestamp", parseReset("Request received at 2026-10-20T10:00:00Z. Retry after 2 seconds.", NOW), NOW + 2000);
+check("reset timestamp overrides unrelated timestamp", parseReset("Request received at 2026-10-20T10:00:00Z. Resets at 2026-10-20 11:00:00.500Z.", NOW), NOW + 3_600_500);
 check("duration capped", parseReset("retry in 10 days", NOW), NOW + 5 * 3_600_000);
 check("timestamp capped", parseReset("reset 2030-01-01T00:00:00Z", NOW), NOW + 7 * 86_400_000);
 check("hyphenated limit ignored", parseReset("You have hit your 5-hour usage limit", NOW), null);
+check("bare clock time ignored", parseReset("Resets at 15:30", NOW), null);
 check("no reset message", parseReset(undefined, NOW), null);
 check("empty reset message", parseReset("", NOW), null);
 
@@ -126,32 +136,35 @@ test("obsolete settings are rejected, never converted or silently ignored", () =
 		assert.deepEqual(settings, before);
 	}
 });
-test("usage round-trips, sanitizes numbers, and leaves no temporary files", () => {
-	const dir = mkdtempSync(join(tmpdir(), "rector-usage-")), path = join(dir, "usage.json");
-	try {
-		assert.deepEqual(readUsage(path), { counts: {}, blocked: {} });
-		writeUsage({ counts: { openai: 3 }, blocked: { zai: NOW + 1000 } }, path);
-		assert.deepEqual(readUsage(path), { counts: { openai: 3 }, blocked: { zai: NOW + 1000 } });
-		writeUsage({ counts: { openai: 4 }, blocked: {} }, path);
-		assert.deepEqual(readUsage(path), { counts: { openai: 4 }, blocked: {} });
-		writeFileSync(path, JSON.stringify({ counts: { good: 2, bad: -1, text: "3" }, blocked: {} }));
-		assert.deepEqual(readUsage(path), { counts: { good: 2 }, blocked: {} });
-		assert.deepEqual(readdirSync(dir), ["usage.json"]);
-	} finally { rmSync(dir, { recursive: true, force: true }); }
+const dispatch = { type: "dispatch", provider: "openai" } as const;
+function usagePath(t: TestContext): string {
+	const dir = mkdtempSync(join(tmpdir(), "rector-usage-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	return join(dir, "usage.json");
+}
+
+test("usage round-trips, sanitizes numbers, and leaves no temporary files", async (t) => {
+	const path = usagePath(t);
+	assert.deepEqual(readUsage(path), { counts: {}, blocked: {} });
+	await updateUsage([dispatch, { type: "block", provider: "zai", deadline: NOW + 1000 }], path);
+	assert.deepEqual(readUsage(path), { counts: { openai: 1 }, blocked: { zai: NOW + 1000 } });
+	if (process.platform !== "win32") assert.equal(statSync(path).mode & 0o777, 0o600);
+	writeFileSync(path, JSON.stringify({ counts: { good: 2, bad: -1, text: "3" }, blocked: {} }));
+	assert.deepEqual(readUsage(path), { counts: { good: 2 }, blocked: {} });
+	assert.deepEqual(readdirSync(dirname(path)).sort(), ["usage.json", "usage.json.lock"]);
 });
-test("invalid and obsolete usage files are rejected without being overwritten", () => {
-	const dir = mkdtempSync(join(tmpdir(), "rector-usage-")), path = join(dir, "usage.json");
-	try {
-		for (const content of ["{broken", "null", '{"openai":3}', '{"counts":{}}']) {
-			writeFileSync(path, content);
-			assert.throws(() => readUsage(path), /Cannot read Rector usage/);
-			assert.equal(readFileSync(path, "utf8"), content);
-		}
-	} finally { rmSync(dir, { recursive: true, force: true }); }
+test("invalid and obsolete usage files are rejected without being overwritten", async (t) => {
+	const path = usagePath(t);
+	for (const content of ["{broken", "null", '{"openai":3}', '{"counts":{}}']) {
+		writeFileSync(path, content);
+		assert.throws(() => readUsage(path), /Cannot read Rector usage/);
+		await assert.rejects(updateUsage([dispatch], path), /Cannot read Rector usage/);
+		assert.equal(readFileSync(path, "utf8"), content);
+	}
 });
-test("a failed atomic replacement leaves the original complete and removes the temporary file", (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "rector-usage-")), path = join(dir, "usage.json");
-	writeUsage({ counts: { openai: 2 }, blocked: {} }, path);
+test("a failed atomic replacement leaves the original complete, cleans up and releases the lock", async (t) => {
+	const path = usagePath(t);
+	await updateUsage([dispatch], path);
 	const before = readFileSync(path, "utf8");
 	let snapshot: { original: string; replacement: string } | undefined;
 	const rename = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
@@ -160,27 +173,82 @@ test("a failed atomic replacement leaves the original complete and removes the t
 	});
 	syncBuiltinESMExports();
 	try {
-		writeUsage({ counts: { openai: 3 }, blocked: {} }, path);
-		assert.deepEqual(snapshot, { original: before, replacement: JSON.stringify({ counts: { openai: 3 }, blocked: {} }) });
+		await updateUsage([dispatch], path);
+		assert.deepEqual(snapshot, { original: before, replacement: JSON.stringify({ counts: { openai: 2 }, blocked: {} }) });
 		assert.equal(readFileSync(path, "utf8"), before);
-		assert.deepEqual(readdirSync(dir), ["usage.json"]);
-	} finally {
-		rename.mock.restore(); syncBuiltinESMExports(); rmSync(dir, { recursive: true, force: true });
-	}
+		assert.deepEqual(readdirSync(dirname(path)).sort(), ["usage.json", "usage.json.lock"]);
+	} finally { rename.mock.restore(); syncBuiltinESMExports(); }
+	await updateUsage([dispatch], path);
+	assert.equal(readUsage(path).counts.openai, 2);
 });
-test("failed persistence preserves the destination and cleans temporary files", () => {
-	const dir = mkdtempSync(join(tmpdir(), "rector-usage-")), path = join(dir, "usage.json");
+test("a readable installation still routes when persistence is unwritable", async (t) => {
+	const path = usagePath(t);
+	await updateUsage([dispatch], path);
+	const f = fixture();
+	const writers = usageWriters(path, f.c);
+	const open = fs.openSync;
+	const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+		if (args[0] === `${path}.lock`) throw Object.assign(new Error("Read-only installation"), { code: "EROFS" });
+		return open(...args);
+	});
+	syncBuiltinESMExports();
 	try {
-		writeUsage({ counts: { openai: 2 }, blocked: {} }, path);
-		const before = readFileSync(path, "utf8");
-		writeUsage({ counts: { invalid: 1n as never }, blocked: {} }, path);
+		await writers.route(f, "complex");
+		assert.deepEqual(readUsage(path).counts, { openai: 1 });
+	} finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+for (const interrupted of [false, true]) test(`cross-process writer ${interrupted ? "interruption" : "serialization"}`, { timeout: 15_000 }, async (t) => {
+	const path = usagePath(t);
+	await updateUsage([dispatch], path);
+	const before = readFileSync(path, "utf8");
+	const child = spawn(process.execPath, ["--input-type=module", "--eval", `
+		import fs from 'node:fs';
+		import { syncBuiltinESMExports } from 'node:module';
+		const [moduleUrl, path] = process.argv.slice(1);
+		const { updateUsage } = await import(moduleUrl);
+		const rename = fs.renameSync;
+		fs.renameSync = (...args) => {
+			fs.writeSync(1, 'ready');
+			// Use a dedicated pipe; loading Pi can change the mode of standard input.
+			try {
+				if (fs.readSync(3, Buffer.alloc(1)) !== 1) throw new Error('Barrier closed');
+			} catch (error) {
+				console.error(error);
+				process.exitCode = 1;
+				throw error;
+			}
+			rename(...args);
+		};
+		syncBuiltinESMExports();
+		await updateUsage([{ type: 'dispatch', provider: 'openai' }], path);
+	`, new URL("./auto-router.ts", import.meta.url).href, path], { stdio: ["ignore", "pipe", "inherit", "pipe"], timeout: 10_000, killSignal: "SIGKILL" });
+	const exited = once(child, "exit");
+	try {
+		assert(child.stdout);
+		const [ready] = await once(child.stdout, "data", { signal: AbortSignal.timeout(7000) });
+		assert.equal(String(ready), "ready");
 		assert.equal(readFileSync(path, "utf8"), before);
-		const directory = join(dir, "destination");
-		mkdirSync(directory); writeFileSync(join(directory, "keep"), "unchanged");
-		writeUsage({ counts: {}, blocked: {} }, directory);
-		assert.equal(readFileSync(join(directory, "keep"), "utf8"), "unchanged");
-		assert.deepEqual(readdirSync(dir).sort(), ["destination", "usage.json"]);
-	} finally { rmSync(dir, { recursive: true, force: true }); }
+		if (interrupted) {
+			await updateUsage([dispatch], path); // Hit the bounded wait while the other process still holds the lock.
+			assert.equal(readFileSync(path, "utf8"), before);
+			child.kill("SIGKILL");
+			assert.deepEqual(await exited, [null, "SIGKILL"]);
+			assert.equal(readFileSync(path, "utf8"), before);
+			await updateUsage([dispatch], path);
+		} else {
+			const contender = updateUsage([dispatch], path);
+			assert.equal(readFileSync(path, "utf8"), before);
+			(child.stdio[3] as Writable).end("1");
+			assert.deepEqual(await exited, [0, null]);
+			await contender;
+		}
+		assert.deepEqual(readUsage(path), { counts: { openai: interrupted ? 2 : 3 }, blocked: {} });
+		assert.deepEqual(readdirSync(dirname(path)).sort(), ["usage.json", "usage.json.lock"]);
+	} finally {
+		child.kill("SIGKILL");
+		await exited;
+	}
 });
 
 function fixture() {
@@ -239,6 +307,86 @@ function response(message: Pick<AssistantMessage, "provider" | "stopReason"> & P
 function failed(model: Model<Api>, errorMessage = "retry after 60 seconds"): NonNullable<ModelRouteRequest<RouterState>["failed"]> {
 	return { model, thinkingLevel: "medium", message: response({ provider: model.provider, model: model.id, errorMessage, stopReason: "error" }) };
 }
+type Definition = { provider: string; id: string; name: string; route: (request: ModelRouteRequest<RouterState>, ctx: ExtensionContext) => Promise<unknown> };
+
+function usageWriters(path: string, c: RectorConfig) {
+	const dir = mkdtempSync(join(tmpdir(), "rector-settings-"));
+	const cwd = process.cwd(), agentDir = process.env.PI_CODING_AGENT_DIR;
+	const routes = new Map<string, Definition["route"]>();
+	let messageEnd!: (event: { message: AssistantMessage }, ctx: ExtensionContext) => void | Promise<void>;
+	try {
+		process.env.PI_CODING_AGENT_DIR = dir; process.chdir(dir);
+		writeFileSync(join(dir, "settings.json"), JSON.stringify({ rector: c }));
+		extension({
+			registerVirtualModel: (def: Definition) => routes.set(def.id, def.route),
+			on: (_event: string, handler: typeof messageEnd) => { messageEnd = handler; },
+		} as unknown as ExtensionAPI, path);
+	} finally {
+		process.chdir(cwd); if (agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = agentDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
+	const context = (modelRegistry: ReturnType<typeof fixture>["registry"]) => ({ modelRegistry, model: { provider: "rector" } }) as ExtensionContext;
+	return {
+		route: (f: ReturnType<typeof fixture>, id: string, overrides?: Partial<ModelRouteRequest<RouterState>>) => routes.get(id)!(f.request(overrides), context(f.registry)),
+		end: (message: AssistantMessage) => messageEnd({ message }, { model: { provider: "rector" } } as ExtensionContext),
+	};
+}
+
+for (const scenario of ["block", "increment", "abort", "no-op"] as const) test(`concurrent ${scenario} preserves both sessions' updates`, { timeout: 5000 }, async (t) => {
+	const path = usagePath(t);
+	const a = fixture(), b = fixture();
+	a.c.models.standard.candidates = ["zai/glm-5.3"];
+	const writers = usageWriters(path, a.c);
+	let entered!: () => void, resume!: () => void;
+	const paused = new Promise<void>((resolve) => { entered = resolve; });
+	const released = new Promise<void>((resolve) => { resume = resolve; });
+	const classify = a.registry.classify;
+	a.registry.classify = async (...args) => { entered(); await released; return classify(...args); };
+	if (scenario !== "no-op") a.setAnswer("complex");
+	const controller = new AbortController();
+	const route = writers.route(a, "auto", { signal: controller.signal });
+	const done = scenario === "abort" ? assert.rejects(route, /abort/i) : route;
+	await paused;
+	try {
+		if (scenario === "increment") await writers.route(b, "complex");
+		else await writers.end(response({ provider: "openai-codex", stopReason: "error" }));
+		if (scenario === "abort") controller.abort();
+		const before = readUsage(path), inode = statSync(path).ino;
+		resume();
+		await done;
+		const usage = readUsage(path);
+		assert.deepEqual(usage.counts, scenario === "block" ? { openai: 1 } : scenario === "increment" ? { openai: 2 } : {});
+		assert.deepEqual(usage.blocked, before.blocked);
+		if (scenario !== "increment") assert(usage.blocked["openai-codex"] > Date.now());
+		if (scenario === "abort" || scenario === "no-op") assert.equal(statSync(path).ino, inode);
+	} finally { resume(); }
+});
+
+test("a retry with no fallback persists its block observation", async (t) => {
+	const path = usagePath(t), f = fixture();
+	const writers = usageWriters(path, f.c);
+	f.noAuth.add("openai-codex");
+	const model = f.catalog.get("openai/gpt-6.1-sol")!;
+	await assert.rejects(writers.route(f, "complex", { reason: "retry", failed: failed(model) }), /no candidate available/);
+	assert.deepEqual(readUsage(path).counts, {});
+	assert(readUsage(path).blocked.openai > Date.now());
+});
+
+test("commit keeps a newer block and only clears the deadline observed by success", async (t) => {
+	const path = usagePath(t);
+	const error = response({ provider: "zai", stopReason: "error", errorMessage: "retry in 60 seconds" });
+	const success = response({ provider: "zai", stopReason: "stop" });
+	const older = recordResponse(readUsage(path), error, NOW)!;
+	await updateUsage([older], path);
+	const staleClear = recordResponse(readUsage(path), success, NOW)!;
+	const extension = recordResponse(readUsage(path), error, NOW + 1000)!;
+	await updateUsage([extension], path);
+	await updateUsage([older, staleClear], path);
+	assert.deepEqual(readUsage(path).blocked, { zai: NOW + 61_000 });
+	await usageWriters(path, config()).end(success);
+	assert.deepEqual(readUsage(path).blocked, {});
+});
+
 function never(f: ReturnType<typeof fixture>): void {
 	f.c.criteria.never = { type: "time", mode: "include", time: { days: [] } };
 }
@@ -427,8 +575,9 @@ test("automatic retry stays in its selected group even if another group is usabl
 });
 test("retry follows candidate order even across providers", async () => {
 	const f = fixture(); const first = await f.route("standard");
-	const next = await f.route("standard", { reason: "retry", state: first.state, failed: failed(first.model) });
+	const next = await f.route("standard", { reason: "retry", state: first.state, failed: failed(first.model, "Retry in 2 seconds. Limit: 100 requests per 1 minute.") });
 	assert.equal(first.model.provider, "zai"); assert.equal(next.model.id, "gpt-6.1-terra");
+	assert.equal(f.usage.blocked.zai, NOW + 2000);
 });
 test("unknown reset uses 30 minutes; existing longer blocks are preserved", async () => {
 	const f = fixture(); const model = f.catalog.get("zai/glm-5.3")!;
@@ -504,7 +653,7 @@ test("context overflow retry can reuse the provider after Pi compacts", async ()
 });
 test("rate limits still block even when their text mentions tokens", () => {
 	const f = fixture();
-	recordResponse(f.usage, response({ provider: "zai", stopReason: "error", errorMessage: "rate limit: too many tokens; retry in 2 seconds" }), NOW);
+	recordResponse(f.usage, response({ provider: "zai", stopReason: "error", errorMessage: "rate limit: 100 tokens per 1 minute; retry in 2 seconds" }), NOW);
 	assert.equal(f.usage.blocked.zai, NOW + 2000);
 });
 test("an observed error blocks the next turn even without a Pi retry", async () => {
@@ -568,7 +717,6 @@ test("registration exposes Rector groups and rejects untrusted project routing",
 		mkdirSync(join(dir, ".pi"));
 		writeFileSync(join(dir, "settings.json"), JSON.stringify({ rector: { models: { custom: { name: "Custom", candidates: ["p/a"] } } } }));
 		writeFileSync(join(dir, ".pi/settings.json"), JSON.stringify({ rector: { models: { custom: { name: "Project Custom", candidates: ["p/b"] } } } }));
-		type Definition = { provider: string; id: string; name: string; route: (request: ModelRouteRequest<RouterState>, ctx: ExtensionContext) => Promise<unknown> };
 		const registrations: Definition[] = [];
 		const hooks: string[] = [];
 		extension({ registerVirtualModel: (definition: Definition) => { registrations.push(definition); }, on: (event: string) => { hooks.push(event); } } as unknown as ExtensionAPI);

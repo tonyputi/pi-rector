@@ -28,8 +28,8 @@
 		"LICENSE"
 	],
 	"peerDependencies": {
-		"@earendil-works/pi-ai": "*",
-		"@earendil-works/pi-coding-agent": "*"
+		"@earendil-works/pi-ai": "^1.4.0",
+		"@earendil-works/pi-coding-agent": "^1.4.0"
 	},
 	"devDependencies": {
 		"@earendil-works/pi-coding-agent": "^1.4.0",
@@ -50,5 +50,8 @@
 			"@semantic-release/npm",
 			"@semantic-release/github"
 		]
+	},
+	"dependencies": {
+		"fs-native-extensions": "1.6.0"
 	}
 }
