@@ -47,6 +47,8 @@ The Release workflow runs semantic-release after a merge to `main`. It publishes
 npm packages, versioned Git tags and GitHub Releases without pushing release commits
 to the protected branch. The npm plugin sets the published package version in the CI
 workspace; the source `package.json` keeps its development-version placeholder.
+If a merge does not start a release run, check that no release is queued or
+running, then use **Actions → Release → Run workflow** and select `main`.
 Use [GitHub Releases](https://github.com/tonyputi/pi-rector/releases) for current
 release notes. The existing `CHANGELOG.md` is retained as historical release notes.
 
